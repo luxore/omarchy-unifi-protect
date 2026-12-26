@@ -1,4 +1,5 @@
 """Exercise relay cleanup using real sockets and an uncooperative child."""
+import io
 import os
 import pathlib
 import signal
@@ -13,16 +14,33 @@ from omarchy_protect.client import _accept_stream_request
 
 
 class RelayTests(unittest.TestCase):
-    def test_abandoned_and_oversized_requests_do_not_escape(self):
-        for chunks in ([b"GET /private HTTP/1.1\r\n", b""], [b"x" * 8192]):
+    def test_partial_delivery_and_termination(self):
+        # Every two-part split and every incomplete prefix of each player request.
+        for method in ("GET", "HEAD"):
+            request = f"{method} /private HTTP/1.1\r\n\r\n".encode()
+            for i in range(len(request) + 1):
+                prefix = [request[:i]] if i else []
+                connection = mock.Mock()
+                connection.recv.side_effect = prefix + [request[i:]]
+                self.assertEqual(_accept_stream_request(connection, "/private"), method == "GET")
+                self.assertEqual(connection.sendall.call_count, 1)
+                self.assertTrue(connection.sendall.call_args.args[0].startswith(b"HTTP/1.1 200 "))
+                if i == len(request):
+                    continue
+                for stop in (b"", TimeoutError(), ConnectionResetError(), BrokenPipeError()):
+                    connection.reset_mock()
+                    connection.recv.side_effect = prefix + [stop]
+                    self.assertFalse(_accept_stream_request(connection, "/private"))
+                    connection.sendall.assert_not_called()
+
+        # An unterminated header uses at most the whole 8192-byte reader budget.
+        for chunk in (1, 7, 1024, 2048):
+            source = io.BytesIO(b"x" * 8193)
             connection = mock.Mock()
-            connection.recv.side_effect = chunks
+            connection.recv.side_effect = lambda count: source.read(min(count, chunk))
             self.assertFalse(_accept_stream_request(connection, "/private"))
             connection.sendall.assert_not_called()
-        for error in (TimeoutError(), ConnectionResetError(), BrokenPipeError()):
-            connection = mock.Mock()
-            connection.recv.side_effect = error
-            self.assertFalse(_accept_stream_request(connection, "/private"))
+            self.assertEqual(source.tell(), 8192)
 
     def test_relay_survives_disconnect_and_reaps_child_that_ignores_term(self):
         child_code = (
